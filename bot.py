@@ -9,7 +9,8 @@ import secrets
 import getpass
 from pathlib import Path
 import httpx
-from report import LABELS, LIMITS, EXAMPLE, clean, album, make_pdf
+from report import (LABELS, LIMITS, EXAMPLE, DEFAULT_BRAND, PHOTO_KEYS,
+                    clean, album, make_pdf, prepare_photo, demo_photos)
 from analysis_engine import cloud_report, local_report, UserError
 
 BASE=Path(__file__).resolve().parent
@@ -26,6 +27,11 @@ PDF='✓ Получить PDF'
 CANCEL='Отменить осмотр'
 MORE='К заметкам'
 ALBUM='Фотоархив'
+PHOTOS='📷 Добавить фото'
+UNDO_PHOTO='Убрать последнее фото'
+STATUS='Сводка осмотра'
+MAX_PHOTOS=30
+PHOTO_SIZE=5*1024*1024
 INVITE='Пригласить подборщика'
 STOPINV='Закрыть приглашение'
 REVOKE='Отключить гостей'
@@ -70,20 +76,25 @@ class Telegram:
             return data['result']
         except (httpx.HTTPError,ValueError,KeyError):
             raise UserError('Нет ответа от Telegram. Проверьте интернет.') from None
-    def voice(self,file_id):
+    def download(self,file_id,limit):
         f=self.call('getFile',file_id=file_id)
-        if f.get('file_size',0)>TOTAL:raise UserError('Файл слишком большой.')
+        if f.get('file_size',0)>limit:raise UserError('Файл слишком большой.')
         try:
             b=bytearray()
             with self.client.stream('GET','https://api.telegram.org/file/bot'+self.token+'/'+f['file_path'],timeout=60) as r:
                 r.raise_for_status()
                 for part in r.iter_bytes(65536):
                     b.extend(part)
-                    if len(b)>TOTAL:raise UserError('Слишком длинная запись.')
-            if not b.startswith(b'OggS'):raise UserError('Нужно обычное голосовое Telegram в формате OGG.')
+                    if len(b)>limit:raise UserError('Файл слишком большой.')
             return bytes(b)
         except (httpx.HTTPError,KeyError):
-            raise UserError('Не удалось получить запись из Telegram. Отправьте голосовое ещё раз.') from None
+            raise UserError('Не удалось скачать файл из Telegram. Повторите попытку.') from None
+    def voice(self,file_id):
+        data=self.download(file_id,TOTAL)
+        if not data.startswith(b'OggS'):raise UserError('Нужно обычное голосовое Telegram в формате OGG.')
+        return data
+    def photo(self,file_id):
+        return self.download(file_id,PHOTO_SIZE)
 
 class Bot:
     def __init__(self,tg,name,db,analyze,cloud):
@@ -94,12 +105,17 @@ class Bot:
         self.db.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,admin INTEGER,brand TEXT);
         CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,user INTEGER,title TEXT,file TEXT);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, val INTEGER);
+        CREATE TABLE IF NOT EXISTS active(user INTEGER PRIMARY KEY, view TEXT, state TEXT);
         PRAGMA secure_delete=ON;''')
+        for u,view,state in db.execute('SELECT user,view,state FROM active JOIN users ON users.id=active.user'):
+            self.drafts[u]=json.loads(state)
+            self.views[u]=view
         self.join=None if db.execute('SELECT 1 FROM users WHERE admin=1').fetchone() else secrets.token_urlsafe(16)
     def link(self,code):
         return 'https://t.me/'+self.name+'?start='+code
-    def say(self,u,text,rows=None):
+    def say(self,u,text,rows=None,quiet=False):
         msg={'chat_id':u,'text':text,'link_preview_options':{'is_disabled':True}}
+        if quiet:msg['disable_notification']=True
         if rows is not None:msg['reply_markup']=keyboard(rows)
         self.tg.call('sendMessage',**msg)
     def send(self,u,data,caption):
@@ -108,21 +124,75 @@ class Bot:
         self.views[u]='home'
         rows=([[RESUME,CANCEL]] if u in self.drafts else [])+[[NEW,SAMPLE],[PAST,SETTINGS]]
         mode='Gemini · при формировании заметки и голосовые будут переданы Google.' if self.cloud else 'Локальный режим · текст по разделам, голос при установленном Whisper.'
-        self.say(u,'Отчёт по осмотру автомобиля\n\nДобавьте ссылку на папку, запишите голосовое и проверьте черновик. Клиенту вы сами перешлёте готовый PDF.\n\n'+mode+' Папку с фото бот не скачивает. Не отправляйте личные данные.',rows)
-    def notes(self,u,extra=''):
+        self.say(u,'Отчёт по осмотру автомобиля\n\nНажмите «Новый осмотр» и сразу записывайте голосовые. Для снимков есть кнопка «Добавить фото». Готовый PDF получите только вы.\n\n'+mode+' Снимки в Gemini не передаются. Не отправляйте личные данные.',rows)
+    def counts(self,d):
+        voices=[v for kind,v in d['items'] if kind=='voice']
+        seconds=sum(v.get('duration',0) for v in voices)
+        return (f'🎙 {len(voices)}  ·  {seconds//60}:{seconds%60:02d}   |   '
+                f'📷 {len(d["photos"])}   |   Текстовых заметок — {len(d["items"])-len(voices)}')
+    def breakdown(self,d):
+        return '\n'.join(f'{LABELS[key]} — {n} фото' for key in PHOTO_KEYS
+                         if (n:=sum(p['key']==key for p in d['photos'])))
+    def picker(self,u):
+        d=self.drafts[u]
+        self.views[u]='photos'
+        d['section']=None
+        buttons=[]
+        for key in PHOTO_KEYS:
+            n=sum(p['key']==key for p in d['photos'])
+            buttons.append('📷 '+LABELS[key]+(f' · {n}' if n else ''))
+        rows=[buttons[i:i+2] for i in range(0,len(buttons),2)]
+        if d['photos']:rows.append([UNDO_PHOTO])
+        pending=sum(not p['key'] for p in d['photos'])
+        hint=f'Выберите раздел для полученных фото ({pending}).' if pending else 'К какому разделу добавить фото?'
+        self.say(u,hint+' Голосовые можно отправлять в любой момент.\n'+self.counts(d),rows+[[MORE]],quiet=True)
+    def notes(self,u,extra='',quiet=False):
         self.views[u]='notes'
         d=self.drafts[u]
-        n=len(d['items'])
-        hint='Пришлите голосовые или текст. Можно несколькими сообщениями. Укажите модель, год, пробег, цену, замечания и свой вывод.'
-        if not self.cloud:
-            hint='Начинайте отдельные фразы с названий разделов. Например «Автомобиль Kia K5. Пробег 83 400 км. Кузов. Окрашена дверь. Вывод. Нужен подъёмник».'
-        self.say(u,(extra+'\n' if extra else '')+('Заметок — '+str(n)+'. Добавьте ещё или сформируйте черновик.' if n else hint)+'\nФотоархив '+('добавлен.' if d['link'] else 'не указан.'),
-                ([[PREP],[UNDO]] if n else [])+([[CONT]] if d.get('draft') else [])+[[ALBUM,BACK]])
+        parts=[extra] if extra else []
+        if not d['items'] and not d['photos']:
+            parts.append('Записывайте голосовые подряд или пишите текст. Можно начать с модели, года и пробега. Для снимков нажмите «Добавить фото» и выберите раздел.')
+            if not self.cloud:parts.append('Начинайте фразы с названия раздела. Например «Кузов. Окрашена дверь. Двигатель. Есть подтёк».')
+        parts.append(self.counts(d))
+        if d['section']:parts.append('Раздел для фото — '+LABELS[d['section']])
+        if d['link']:parts.append('Ссылка на фотоархив добавлена.')
+        rows=[[PHOTOS,PREP],[STATUS,ALBUM]]
+        if d['items']:rows.append([UNDO])
+        if d.get('draft'):rows.append([CONT])
+        self.say(u,'\n'.join(parts),rows+[[BACK]],quiet=quiet)
+    def collect_photos(self,d):
+        photos={}
+        for i,p in enumerate(d['photos'],1):
+            try:
+                data=prepare_photo(self.tg.photo(p['file_id']))
+            except (UserError,ValueError):
+                raise UserError(f'Не удалось загрузить фото №{i} ({LABELS[p["key"]]}). Черновик сохранён. Повторите создание PDF или уберите фото через «К заметкам» → «Сводка осмотра».') from None
+            photos.setdefault(p['key'],[]).append((data,p['caption']))
+        return photos
+    def add_photo(self,u,m):
+        d=self.drafts[u]
+        if len(d['photos'])>=MAX_PHOTOS:
+            raise UserError('В PDF помещается до 30 фото. Остальные можно приложить ссылкой через «Фотоархив».')
+        candidates=[p for p in m['photo'] if p.get('file_size',0)<=PHOTO_SIZE and p.get('file_id')]
+        if not candidates:raise UserError('Пришлите снимок как обычную фотографию Telegram до 5 МБ.')
+        best=max(candidates,key=lambda p:p.get('width',0)*p.get('height',0))
+        group=m.get('media_group_id')
+        previous=next((p for p in d['photos'] if group and p['group']==group),None)
+        key=previous['key'] if previous else d['section']
+        caption=clean(m.get('caption',''))
+        if len(caption)>160:caption=caption[:159]+'…'
+        d['photos'].append({'file_id':best['file_id'],'key':key,'group':group,'caption':caption})
+        # A Telegram album arrives as separate messages. Keep its original section.
+        if previous:return
+        if not key:return self.picker(u)
+        text=('Принимаю альбом. Итоговое число фото см. в сводке.' if group else 'Фото добавлено.')
+        self.notes(u,text,quiet=True)
     def preview(self,u):
         self.views[u]='preview'
         d=self.drafts[u]
         summary='ЧЕРНОВИК  /  Проверьте факты и суммы\n\n'+'\n\n'.join(LABELS[k]+'\n'+v for k,v in d['draft'].items() if v)
-        summary+='\n\nФотоархив\n'+(d['link'] or 'Без ссылки')
+        if d['photos']:summary+='\n\nФото в PDF\n'+self.breakdown(d)
+        if d['link']:summary+='\n\nФотоархив\n'+d['link']
         for part in chunks(summary):self.say(u,part)
         self.say(u,'Проверьте текст перед созданием PDF. Изменять можно любой раздел.',[[PDF],[EDIT,ALBUM],[MORE,BACK]])
     def settings(self,u,admin,brand):
@@ -147,8 +217,8 @@ class Bot:
         else:
             if t.startswith('/start'):self.say(u,'Это закрытый бот. Откройте персональную ссылку-приглашение.')
             return None
-        with self.db:self.db.execute('INSERT INTO users VALUES(?,?,?)',(u,admin,'Автоподбор'))
-        return admin,'Автоподбор'
+        with self.db:self.db.execute('INSERT INTO users VALUES(?,?,?)',(u,admin,DEFAULT_BRAND))
+        return admin,DEFAULT_BRAND
     def handle(self,m):
         chat=m.get('chat',{})
         u=chat.get('id')
@@ -156,6 +226,23 @@ class Bot:
         t=m.get('text','').strip()
         who=self.authorize(u,t)
         if not who:return
+        # A retry after a lost Telegram acknowledgement must not duplicate a recording.
+        mid=m.get('message_id')
+        d=self.drafts.get(u)
+        if mid and d and mid in d.get('received',[]):return
+        try:
+            self.dispatch(u,m,t,who)
+        finally:
+            with self.db:
+                active=self.drafts.get(u)
+                if active is not None:
+                    if mid:
+                        active['received']=(active.get('received',[])+[mid])[-300:]
+                    self.db.execute('INSERT OR REPLACE INTO active VALUES(?,?,?)',
+                                    (u,self.views.get(u,'notes'),json.dumps(active,ensure_ascii=False)))
+                elif d is not None:
+                    self.db.execute('DELETE FROM active WHERE user=?',(u,))
+    def dispatch(self,u,m,t,who):
         admin,brand=who
         view=self.views.get(u,'home')
         d=self.drafts.get(u)
@@ -164,16 +251,15 @@ class Bot:
             self.drafts.pop(u,None)
             return self.menu(u)
         if t==SAMPLE or t=='/demo':
-            self.send(u,make_pdf(EXAMPLE,brand=brand,demo=True),'Пример оформления. Все данные вымышлены.')
+            self.send(u,make_pdf(EXAMPLE,brand=brand,photos=demo_photos()),'Kia K5 · 2021')
             return self.menu(u)
         if t==SETTINGS:return self.settings(u,admin,brand)
         if t==NEW or t=='/new':
             if d:
                 self.say(u,'Сначала завершите текущий осмотр.',[[RESUME,CANCEL],[BACK]])
                 return
-            self.drafts[u]={'link':'','items':[]}
-            self.views[u]='archive'
-            return self.say(u,'Отправьте ссылку на папку с фотографиями (Яндекс Диск, Google Диск, Облако Mail и другие) или пропустите этот шаг.',[[SKIP],[BACK]])
+            self.drafts[u]={'link':'','items':[],'photos':[],'section':None}
+            return self.notes(u,'Осмотр начат.')
         if t==PAST:
             rows=self.db.execute('SELECT id,title FROM reports WHERE user=? ORDER BY id DESC',(u,)).fetchall()
             self.views[u]='history'
@@ -203,6 +289,7 @@ class Bot:
             self.invite=None
             with self.db:
                 self.db.execute('DELETE FROM reports WHERE user IN (SELECT id FROM users WHERE admin=0)')
+                self.db.execute('DELETE FROM active WHERE user IN (SELECT id FROM users WHERE admin=0)')
                 self.db.execute('DELETE FROM users WHERE admin=0')
             self.drafts={k:v for k,v in self.drafts.items() if k==u}
             self.views={}
@@ -215,18 +302,63 @@ class Bot:
             with self.db:self.db.execute('UPDATE users SET brand=? WHERE id=?',(clean(t),u))
             return self.settings(u,admin,clean(t))
         if not d:return self.menu(u)
+        if 'voice' in m and view in ('notes','photos','archive','home','preview','summary'):
+            if len(d['items'])>=20:raise UserError('В одном осмотре до 20 заметок. Сформируйте отчёт или уберите последнюю.')
+            v=m['voice']
+            voices=[x for k,x in d['items'] if k=='voice']+[v]
+            if sum(x.get('duration',0) for x in voices)>MAX_SECONDS or sum(x.get('file_size',0) for x in voices)>TOTAL:
+                raise UserError('Лимит одного отчёта — 20 минут и 12 МБ аудио. Последняя запись не добавлена.')
+            d['items'].append(('voice',{k:v[k] for k in ('file_id','duration','file_size') if k in v}))
+            prior=d.pop('draft',None)
+            if view=='photos':return self.picker(u)
+            return self.notes(u,'Добавлена запись. Сформируйте черновик заново и проверьте ручные правки.' if prior else '',quiet=True)
+        if 'photo' in m and view in ('notes','photos','archive','home','preview','summary'):
+            return self.add_photo(u,m)
+        if t==PHOTOS:return self.picker(u)
+        if t==STATUS:
+            self.views[u]='summary'
+            desc=[self.counts(d),self.breakdown(d)]
+            rows=[]
+            if d['photos']:
+                desc.append('Чтобы удалить снимок, нажмите его номер. Снимки перечислены в порядке отправки.')
+                buttons=[f'Убрать №{i}' for i in range(1,len(d['photos'])+1)]
+                rows=[buttons[i:i+3] for i in range(0,len(buttons),3)]
+                for i,p in enumerate(d['photos'],1):
+                    desc.append(f'№{i} · '+LABELS.get(p['key'],'Выберите раздел')+(' · '+p['caption'][:45] if p['caption'] else ''))
+            desc.append('До 20 заметок, 20 минут и 12 МБ аудио, 30 фото. Полный архив можно приложить ссылкой.')
+            return self.say(u,'\n'.join(x for x in desc if x),[[MORE,PHOTOS]]+rows)
+        if view=='summary' and re.fullmatch(r'Убрать №[0-9]{1,2}',t):
+            i=int(t.split('№')[1])
+            if 1<=i<=len(d['photos']):d['photos'].pop(i-1)
+            return self.notes(u)
+        if view in ('photos','summary'):
+            if t==MORE:return self.notes(u)
+            if t==UNDO_PHOTO:
+                if d['photos']:d['photos'].pop()
+                return self.picker(u)
+            choice=t.removeprefix('📷 ').split(' · ')[0]
+            key=next((k for k in PHOTO_KEYS if LABELS[k]==choice),None)
+            if key and view=='photos':
+                d['section']=key
+                for p in d['photos']:
+                    if not p['key']:p['key']=key
+                return self.notes(u,'Отправляйте фото по одному или альбомом. Голосовые можно записывать на любую тему.')
+            if t not in (PREP,ALBUM,RESUME):
+                raise UserError('Выберите действие на клавиатуре или нажмите «К заметкам».')
         if t==RESUME or (t==CONT and view=='notes'):
             return self.preview(u) if d.get('draft') else self.notes(u)
         if t==ALBUM:
             self.views[u]='archive'
             return self.say(u,'Введите новую ссылку. «Без ссылки» уберёт фотоархив из PDF.',[[SKIP],[BACK]])
-        if view=='archive':
+        if view=='archive' or (view=='notes' and t==SKIP):
             if t!=SKIP and not album(t):raise UserError('Нужна HTTPS-ссылка на папку фотосервиса. Для продолжения можно нажать «Без ссылки».')
             d['link']='' if t==SKIP else t
             return self.preview(u) if d.get('draft') else self.notes(u)
         if view=='preview':
             if t==PDF:
-                data=make_pdf(d['draft'],d['link'],brand)
+                if any(not p['key'] for p in d['photos']):return self.picker(u)
+                if d['photos']:self.say(u,'Собираю PDF с фотографиями. Дождитесь готового файла.')
+                data=make_pdf(d['draft'],d['link'],brand,photos=self.collect_photos(d))
                 f=self.send(u,data,'Готовый отчёт об осмотре')
                 title=d['draft']['car'] or 'Осмотр'
                 self.save(u,title,f)
@@ -250,26 +382,24 @@ class Bot:
             if not clean(t) or len(clean(t))>LIMITS[k]:raise UserError('Нужен текст до '+str(LIMITS[k])+' знаков.')
             d['draft'][k]='' if t=='-' else clean(t)
             return self.preview(u)
-        if view!='notes':return self.menu(u)
+        if view not in ('notes','photos','summary'):return self.menu(u)
         if t==UNDO:
             if d['items']:d['items'].pop()
             d.pop('draft',None)
             return self.notes(u)
         if t==PREP:
-            if not d['items']:return self.notes(u)
+            if any(not p['key'] for p in d['photos']):return self.picker(u)
+            if not d['items']:
+                if not d['photos']:return self.notes(u,'Сначала добавьте запись, текст или фото.')
+                d['draft']=dict.fromkeys(LABELS,'')
+                return self.preview(u)
             self.say(u,'Готовлю черновик. Это может занять несколько минут.')
             items=[(kind,self.tg.voice(x['file_id']) if kind=='voice' else x) for kind,x in d['items']]
             if sum(len(x) for k,x in items if k=='voice')>TOTAL:raise UserError('Общий размер аудио выше 12 МБ.')
             d['draft']=self.analyze(items)
             return self.preview(u)
         if len(d['items'])>=20:raise UserError('В одном осмотре до 20 заметок. Сформируйте отчёт или уберите последнюю.')
-        if 'voice' in m:
-            v=m['voice']
-            voices=[x for k,x in d['items'] if k=='voice']+[v]
-            if sum(x.get('duration',0) for x in voices)>MAX_SECONDS or sum(x.get('file_size',0) for x in voices)>TOTAL:
-                raise UserError('Лимит одного отчёта — 20 минут и 12 МБ аудио.')
-            d['items'].append(('voice',v))
-        elif t:
+        if t:
             if album(t):
                 d['link']=t
                 return self.notes(u)
@@ -277,7 +407,7 @@ class Bot:
             if len(t)+sum(len(x) for k,x in d['items'] if k=='text')>12000:raise UserError('Лимит заметок — 12 000 знаков.')
             d['items'].append(('text',t))
         else:
-            raise UserError('Нужен текст или голосовое сообщение. Добавьте фотографии ссылкой на папку.')
+            raise UserError('Пришлите голосовое, текст или обычное фото Telegram. Файлы как документы не поддерживаются.')
         d.pop('draft',None)
         self.notes(u)
 

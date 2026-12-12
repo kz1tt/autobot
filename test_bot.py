@@ -17,6 +17,8 @@ class FakeTG:
             return {'document':{'file_id':'example-file-id'}}
     def voice(self,id):
         return b'OggS-test-'+id.encode()
+    def photo(self,id):
+        return (ASSETS/f'example-{id}.jpg').read_bytes()
 
 class TestBot(unittest.TestCase):
     def setUp(self):
@@ -109,5 +111,112 @@ class TestBot(unittest.TestCase):
         self.assertFalse(self.bot.drafts)
         self.write(SAMPLE)
         self.assertIn(b'%PDF',self.t.pdf[0])
+
+    def voice(self,i):
+        self.write('',message_id=1000+i,voice={'file_id':str(i),'duration':5,'file_size':1500})
+    def pic(self,i,**kw):
+        sizes=[{'file_id':'thumb','width':64,'height':48},
+               {'file_id':str(i),'width':768,'height':512}]
+        self.write('',photo=sizes,**kw)
+    def section(self,key):
+        self.write(PHOTOS)
+        row_texts=[b['text'] for row in self.t.out[-1]['reply_markup']['keyboard'] for b in row]
+        self.write(next(t for t in row_texts if t.startswith('📷 '+LABELS[key])))
+
+    def test_continuous_recording_and_two_photo_sections(self):
+        self.write(NEW)
+        self.voice(0)
+        self.section('body')
+        self.pic(0,media_group_id='one',caption='Общий вид')
+        self.pic(1,media_group_id='one')
+        for i in range(1,11):self.voice(i)
+        self.assertIn('🎙 11',self.t.out[-1]['text'])
+        self.assertTrue(self.t.out[-1]['disable_notification'])
+        self.section('interior')
+        self.pic(2)
+        self.voice(11)
+        self.assertEqual(self.calls,[])
+        self.assertEqual([p['key'] for p in self.bot.drafts[4]['photos']],['body','body','interior'])
+        self.write(PREP)
+        self.assertEqual(self.calls,[[('voice',self.t.voice(str(i))) for i in range(12)]])
+        self.assertIn('Кузов и окрасы — 2 фото',self.t.out[-2]['text'])
+        self.write(PDF)
+        self.assertIn(b'%PDF',self.t.pdf[-1])
+        self.assertGreaterEqual(self.t.pdf[-1].count(b'/Subtype /Image'),4)
+        self.assertNotIn(4,self.bot.drafts)
+        self.assertIsNone(self.db.execute('select * from active').fetchone())
+    def test_pending_album_and_interleaving(self):
+        self.write(NEW)
+        self.pic(0,media_group_id='x')
+        self.voice(1)
+        self.pic(1,media_group_id='x')
+        self.write(LABELS['body'])
+        self.section('engine')
+        self.pic(3,media_group_id='x')
+        self.pic(2)
+        self.assertEqual([p['key'] for p in self.bot.drafts[4]['photos']],['body']*3+['engine'])
+        self.write(STATUS)
+        self.write('Убрать №2')
+        self.assertEqual([p['file_id'] for p in self.bot.drafts[4]['photos']],['0','3','2'])
+        self.write(CANCEL)
+        self.assertIsNone(self.db.execute('select * from active').fetchone())
+    def test_restore_and_deduplicate(self):
+        self.write(NEW)
+        self.voice(0)
+        self.section('body')
+        self.pic(0,message_id=11)
+        self.bot=Bot(self.t,'TestBot',self.db,self.bot.analyze,True)
+        self.voice(0)
+        self.pic(0,message_id=11)
+        self.pic(1,message_id=12)
+        self.voice(1)
+        self.write(PREP)
+        self.assertEqual(len(self.calls[0]),2)
+        self.assertEqual([p['file_id'] for p in self.bot.drafts[4]['photos']],['0','1'])
+        self.bot=Bot(self.t,'TestBot',self.db,self.bot.analyze,True)
+        self.write(PDF)
+        self.assertEqual(len(self.t.pdf),1)
+    def test_photo_only_and_retry(self):
+        self.write(NEW)
+        self.section('wheels')
+        self.pic(3,caption='Протектор')
+        self.write(PREP)
+        self.assertFalse(self.calls)
+        with patch.object(self.t,'photo',return_value=b'bad'):
+            with self.assertRaises(UserError):self.write(PDF)
+        self.assertFalse(self.t.pdf)
+        self.assertEqual(self.bot.views[4],'preview')
+        self.write(PDF)
+        self.assertIn(b'/Subtype /Image',self.t.pdf[-1])
+    def test_caps_and_new_car(self):
+        self.write(NEW)
+        for i in range(20):self.voice(i)
+        with self.assertRaises(UserError):self.voice(20)
+        self.section('wheels')
+        for i in range(30):self.pic(3,media_group_id=str(i//10))
+        with self.assertRaises(UserError):self.pic(3)
+        self.write(CANCEL)
+        self.write(NEW)
+        self.assertEqual(self.bot.drafts[4]['photos'],[])
+        self.assertEqual(self.bot.drafts[4]['items'],[])
+    def test_new_fields_local(self):
+        result=group_notes(['Электроника. Датчик не проверял. Шины. Износ. Документы. Есть договор.'])
+        self.assertEqual(result['electronics'],'Датчик не проверял')
+        self.assertEqual(result['wheels'],'Износ')
+        self.assertEqual(result['documents'],'Есть договор')
+    def test_foreign_photos_and_guest_removal(self):
+        self.write(NEW)
+        self.section('interior')
+        self.write(SETTINGS)
+        self.write(INVITE)
+        self.write('/start '+self.bot.invite[0],uid=6)
+        self.write(NEW,uid=6)
+        self.write('',uid=6,photo=[{'file_id':'3'}])
+        self.assertEqual(self.bot.drafts[4]['photos'],[])
+        self.write(REVOKE)
+        self.write('Да, отключить гостей')
+        other=Bot(self.t,'TestBot',self.db,self.bot.analyze,True)
+        self.assertNotIn(6,other.drafts)
+        self.assertIn(4,other.drafts)
 
 if __name__=='__main__':unittest.main()
