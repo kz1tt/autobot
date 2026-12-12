@@ -1,0 +1,14 @@
+{
+  "name": "AutoBot • тест в Telegram",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
+  "postCreateCommand": "sh setup.sh",
+  "secrets": {
+    "TELEGRAM_BOT_TOKEN": {
+      "description": "Токен отдельного Telegram-бота из BotFather"
+    },
+    "GEMINI_API_KEY": {
+      "description": "Ключ Gemini API для голосовых. Для демонстрации PDF можно пропустить.",
+      "documentationUrl": "https://aistudio.google.com/apikey"
+    }
+  }
+}

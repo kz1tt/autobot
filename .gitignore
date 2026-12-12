@@ -1,0 +1,8 @@
+private/
+.venv/
+.env
+__pycache__/
+*.sqlite*
+
+.env.*
+*.log
