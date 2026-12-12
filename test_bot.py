@@ -1,5 +1,6 @@
 """Offline checks. They use no network and do not require API keys."""
-import json,sqlite3,base64,unittest
+import json,re,sqlite3,base64,unittest
+from reportlab.pdfbase import pdfmetrics
 import httpx
 from bot import *
 from analysis_engine import group_notes
@@ -257,5 +258,63 @@ class TestBot(unittest.TestCase):
         other=Bot(self.t,'TestBot',self.db,self.bot.analyze,True)
         self.assertNotIn(6,other.drafts)
         self.assertIn(4,other.drafts)
+
+class TestReport(unittest.TestCase):
+    LINK='https://disk.yandex.ru/d/fake'
+    SCENARIOS=[{},{'wheels':1},{'body':3},{'body':5,'interior':2},{'body':3,'engine':1,'interior':3},
+               {'body':4,'interior':3,'wheels':2},{'body':5,'engine':2,'interior':4,'wheels':2},
+               {'body':6,'interior':5,'running':4},{'body':8,'engine':3,'interior':5,'wheels':3,'running':2}]
+    def data(self,**kw):
+        d={k:clean(v) for k,v in EXAMPLE.items()}
+        d.update(kw)
+        return d
+    def photos(self,counts):
+        out={}
+        n=0
+        for key,count in counts.items():
+            out[key]=[]
+            for _ in range(count):
+                blob=prepare_photo((ASSETS/f'example-{n%4}.jpg').read_bytes())
+                out[key].append((blob,'Подпись' if n%2 else ''))
+                n+=1
+        return out
+    def test_empty_price_is_not_printed(self):
+        names=lambda d:[label for label,_ in header_stats(d)]
+        self.assertEqual(names(self.data()),['ОДОМЕТР','ЦЕНА ПРОДАВЦА'])
+        for empty in ('',' ','Нет данных','нет данных.','—','Не указана'):
+            self.assertEqual(names(self.data(price=empty)),['ОДОМЕТР'])
+        self.assertEqual(names(self.data(mileage='')),['ЦЕНА ПРОДАВЦА'])
+        self.assertEqual(header_stats(self.data(price='',mileage='')),[])
+        self.assertEqual(names(self.data(price='0 ₽')),['ОДОМЕТР','ЦЕНА ПРОДАВЦА'])
+        for values in ({**EXAMPLE,'price':''},{**EXAMPLE,'price':'','mileage':''}):
+            self.assertIn(b'%PDF',make_pdf(values,photos=demo_photos()))
+    def test_pages_have_no_hanging_tail(self):
+        for counts in self.SCENARIOS:
+            for link in ('',self.LINK):
+                lay=plan_layout(self.data(),link,self.photos(counts))
+                msg=f'{counts} link={bool(link)} fills={lay.fills}'
+                for fill in lay.fills:self.assertLessEqual(fill,1,msg)
+                if len(lay.pages)>1:
+                    self.assertGreaterEqual(lay.fills[-1],.3,msg)
+                    self.assertNotEqual({a.kind for a in lay.page_atoms(-1)},{'L'},msg)
+    def test_numbering_photos_and_page_count(self):
+        counts={'body':5,'engine':2,'interior':4,'wheels':2}
+        photos=self.photos(counts)
+        lay=plan_layout(self.data(),self.LINK,photos)
+        self.assertEqual([a.num for a in lay.atoms if a.first and a.num],list(range(1,10)))
+        self.assertEqual(sum(len(a.row[0]) for a in lay.atoms if a.kind=='r'),sum(counts.values()))
+        self.assertEqual(sum(1 for a in lay.atoms if a.kind=='L'),1)
+        pdf=make_pdf(self.data(),self.LINK,photos=photos)
+        self.assertEqual(len(re.findall(rb'/Type /Page\b(?!s)',pdf)),len(lay.pages))
+        self.assertEqual(len(lay.pages),4)
+        self.assertEqual(len(plan_layout(self.data(),'',{}).pages),2)
+    def test_cyrillic_fonts(self):
+        text='абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ₽№«»—–…·↗'
+        for name in ('I','B'):
+            glyphs=pdfmetrics.getFont(name).face.charToGlyph
+            self.assertEqual([c for c in text if ord(c) not in glyphs],[])
+        pdf=make_pdf(EXAMPLE,photos=demo_photos())
+        self.assertIn(b'Inter-Regular',pdf)
+        self.assertIn(b'Inter-Bold',pdf)
 
 if __name__=='__main__':unittest.main()

@@ -112,11 +112,184 @@ WHITE='#FFFFFF'
 LILAC='#C4A5FF'
 VIOLET='#632CC6'
 RULE='#E6E2ED'
+END=H-52                          # content never goes below this line, the footer sits under it
+HEAD_FIRST,HEAD_SLIM,HEAD_NEXT=183,140,91
+GAP=10                            # between two photos of one row
+SCALES=(1,.95,.9,.85,.8,.75,.7)   # photo size steps, 1 is the nominal size
+TARGET_FILL=.8                    # below this average page fill, smaller photos may save a page
+TAIL_WEIGHT=.8                    # how strongly an empty bottom of the last page is penalised
+
+# Odometer and price are optional. An empty value or a bare placeholder is not printed.
+PLACEHOLDERS={'-','—','–','?','нет данных','нет','не указано','не указана','не указан',
+              'не названа','не названо','неизвестно','не известно','n/a','na','none','null'}
+
+def blank(s):
+    t=clean(s or '').strip(' .:;!').lower()
+    return not t or t in PLACEHOLDERS
+
+def header_stats(data):
+    """Blocks for the first-page header. Missing values are left out, never filled with a stub."""
+    return [(label,data[k]) for k,label in (('mileage','ОДОМЕТР'),('price','ЦЕНА ПРОДАВЦА'))
+            if not blank(data[k])]
+
+class Atom:
+    """The smallest piece of the flow that is never cut: one text line or one photo row."""
+    def __init__(self,kind,key,num,**kw):
+        self.kind,self.key,self.num=kind,key,num   # kind: v verdict line, t text line, r photo row, L link
+        self.h=self.trail=self.head=self.foot=0    # own height, gap after, heading above a run, box bottom
+        self.rule=None                             # where a divider is drawn below the atom
+        self.first=False                           # first atom of its section
+        self.text,self.row,self.x=('',None,M)
+        self.pos=self.count=0
+        self.__dict__.update(kw)
+
+def photo_rows(items,scale):
+    """Photos go two per row, in the order they were sent. An odd last photo takes the full width."""
+    for i in range(0,len(items),2):
+        group=items[i:i+2]
+        box_w=(W-2*M-GAP)/2 if len(group)==2 else W-2*M
+        top=(178 if len(group)==2 else 200)*scale
+        frames=[]
+        for reader,w,h,caption in group:
+            k=min(box_w/w,top/h)
+            frames.append((reader,w*k,h*k,lines(caption,box_w-4,11)))
+        yield frames,box_w,max(f[2] for f in frames),max(len(f[3]) for f in frames)*14
+
+def build_atoms(data,blocks,items,scale,link):
+    atoms=[]
+    num=0
+    for k in blocks:
+        verdict=k=='verdict'
+        num+=int(not verdict)
+        x=M+16 if verdict else M+33
+        text=lines(data[k],W-M-x-(16 if verdict else 0),15)
+        rows=list(photo_rows(items.get(k,[]),scale))
+        mine=[]
+        for n,l in enumerate(text):
+            a=Atom('v' if verdict else 't',k,None if verdict else num,h=20,text=l,x=x,pos=n,count=len(text))
+            if verdict:
+                a.head=24
+                if n==len(text)-1:a.h,a.trail=40,16      # box bottom and the gap after the box
+                else:a.foot=20                           # box bottom if the page ends here
+            else:
+                a.head=17
+                if n==len(text)-1:
+                    a.trail=15 if rows else 30
+                    if not rows:a.rule=15
+            mine.append(a)
+        for frames,box_w,height,cap_h in rows:
+            mine.append(Atom('r',k,None if verdict else num,h=height+cap_h+4,trail=13,head=29,
+                             row=(frames,box_w,height)))
+        if rows:
+            mine[-1].trail=28
+            mine[-1].rule=13
+        if mine:mine[0].first=True
+        atoms+=mine
+    if link:atoms.append(Atom('L','link',None,h=47))
+    return atoms
+
+def breaks(atoms,cap_first):
+    """Where a page may start. Short texts stay whole, a text keeps its first photo, the link keeps its row."""
+    ok=[True]*len(atoms)
+    for i in range(1,len(atoms)):
+        a,b=atoms[i-1],atoms[i]
+        if b.kind=='L':ok[i]=False
+        elif a.key==b.key:
+            if a.kind==b.kind and a.kind in ('t','v'):
+                ok[i]=b.count>=4 and 2<=b.pos<=b.count-2
+            elif a.kind=='t' and b.kind=='r':
+                ok[i]=17+20*a.count+15+b.h>cap_first
+    return ok
+
+def paginate(atoms,ok,cap_first,cap_next):
+    """Choose page breaks for the whole report at once and spread the free space evenly.
+
+    Returns [(first atom, end atom, used height, page height)]. The cost is the number of pages
+    first, then the squared free space left under each page, so no page is left almost empty.
+    """
+    n=len(atoms)
+    P=[0]*(n+1)
+    R=[0]*(n+1)
+    for i,a in enumerate(atoms):
+        P[i+1]=P[i]+a.h+a.trail
+        R[i+1]=R[i]+(a.head if i and a.key!=atoms[i-1].key else 0)
+    def used(i,j):
+        last=atoms[j-1]
+        return P[j]-P[i]-last.trail+atoms[i].head+R[j]-R[i+1]+last.foot
+    INF=float('inf')
+    best=[INF]*(n+1)
+    prev=[0]*(n+1)
+    best[0]=0
+    for j in range(1,n+1):
+        for i in range(j-1,-1,-1):
+            cap=cap_first if i==0 else cap_next
+            c=used(i,j)
+            if c>cap+40 and j-i>1:break
+            if (i and not ok[i]) or best[i]==INF:continue
+            if c>cap:
+                if j-i>1:continue
+                slack=1                       # one piece taller than a page still has to go somewhere
+            else:slack=(cap-c)/cap
+            pen=1000+(TAIL_WEIGHT if j==n else 1)*slack*slack
+            if best[i]+pen<best[j]:
+                best[j],prev[j]=best[i]+pen,i
+    if best[n]==INF:return None
+    pages=[]
+    j=n
+    while j:
+        i=prev[j]
+        pages.append((i,j,used(i,j),cap_first if i==0 else cap_next))
+        j=i
+    return pages[::-1]
+
+class Layout:
+    def __init__(self,atoms,pages,scale,stats):
+        self.atoms,self.pages,self.scale,self.stats=atoms,pages,scale,stats
+    @property
+    def fills(self):
+        return [c/cap for _,_,c,cap in self.pages]
+    def page_atoms(self,p):
+        return self.atoms[self.pages[p][0]:self.pages[p][1]]
+
+def section_keys(data,photos):
+    blocks=[k for k in list(LABELS)[3:] if data[k] or photos.get(k)]
+    if not blocks:
+        data['other']='Подборщик не добавил комментариев.'
+        blocks=['other']
+    return blocks
+
+def plan_layout(data,link='',photos=None):
+    """Split the report into pages. Photos shrink step by step only when that saves a page."""
+    photos=photos or {}
+    blocks=section_keys(data,photos)
+    items={}
+    for k,lst in photos.items():
+        items[k]=[]
+        for blob,caption in lst:
+            reader=ImageReader(BytesIO(blob))
+            w,h=reader.getSize()
+            items[k].append((reader,w,h,caption))
+    stats=header_stats(data)
+    cap_first=END-((HEAD_FIRST if stats else HEAD_SLIM)+18)
+    cap_next=END-(HEAD_NEXT+18)
+    def attempt(scale):
+        atoms=build_atoms(data,blocks,items,scale,link)
+        pages=paginate(atoms,breaks(atoms,cap_first),cap_first,cap_next)
+        if pages is None:pages=paginate(atoms,[True]*len(atoms),cap_first,cap_next)
+        return Layout(atoms,pages,scale,stats)
+    best=attempt(1)
+    if len(best.pages)>1 and any(items.values()) and sum(best.fills)/len(best.pages)<TARGET_FILL:
+        for s in SCALES[1:]:
+            cand=attempt(s)
+            if len(cand.pages)<len(best.pages):best=cand
+    return best
+
 def make_pdf(values,link='',brand=DEFAULT_BRAND,photos=None):
     photos=photos or {}
     data={k:clean(values.get(k,'') or '') for k in LABELS}
     if link and not album(link):
         raise ValueError('Некорректная ссылка')
+    lay=plan_layout(data,link,photos)
     stream=BytesIO()
     doc=canvas.Canvas(stream,pagesize=(W,H),pageCompression=1)
     doc.setAuthor(brand)
@@ -133,8 +306,9 @@ def make_pdf(values,link='',brand=DEFAULT_BRAND,photos=None):
         doc.setFont(font,size)
         doc.setFillColor(HexColor(color))
         (doc.drawRightString if right else doc.drawString)(x,H-y,txt)
-    def page(first):
-        h=183 if first else 91
+    def chrome(first):
+        stats=lay.stats
+        h=(HEAD_FIRST if stats else HEAD_SLIM) if first else HEAD_NEXT
         rect(0,0,W,h,NAVY)
         if brand.upper()==DEFAULT_BRAND:
             side=150 if first else 116
@@ -156,106 +330,67 @@ def make_pdf(values,link='',brand=DEFAULT_BRAND,photos=None):
                 rows=lines(car,W-2*M,18,'B')
                 for i,row in enumerate(rows[:2]):tx(M,89+20*i,row,18,WHITE,'B',fit=W-2*M)
             else:tx(M,108,car,29,WHITE,'B',fit=W-2*M)
-            for x,k,c in [(M,'mileage','ОДОМЕТР'),(229,'price','ЦЕНА ПРОДАВЦА')]:
-                tx(x,136,c,10,LILAC,'B')
-                tx(x,161,data[k] or 'Нет данных',19,WHITE,'B',fit=184)
+            two=len(stats)==2
+            for x,(label,value) in zip((M,229),stats):
+                tx(x,136,label,10,LILAC,'B')
+                tx(x,161,value,19,WHITE,'B',fit=184 if two else W-2*M)
         else:
             tx(M,75,car,17,WHITE,'B',fit=W-2*M)
         rect(M,H-42,W-2*M,1,RULE)
         tx(M,H-19,'Отчёт составлен '+date.today().strftime('%d.%m.%Y'),11,FADE,fit=W-2*M-32)
         tx(W-M,H-19,f'{doc.getPageNumber():02d}',11,FADE,'B',True)
         return h+18
-    y=page(True)
-    end=H-52
-    def new():
+    def draw_row(a,y):
+        frames,box_w,height=a.row
+        for j,(reader,iw,ih,caption) in enumerate(frames):
+            left=M+j*(box_w+GAP)
+            dx=left+(box_w-iw)*.5
+            dy=H-y-(height+ih)*.5
+            rect(left,y,box_w,height,'#F5F4F7',6)
+            doc.saveState()
+            path=doc.beginPath()
+            path.roundRect(dx,dy,iw,ih,5)
+            doc.clipPath(path,stroke=0,fill=0)
+            doc.drawImage(reader,dx,dy,iw,ih)
+            doc.restoreState()
+            for i,line in enumerate(caption):tx(left+2,y+height+15+14*i,line,11,FADE)
+    def draw_run(run,y,last):
+        """One section's part that sits on this page: its heading, text lines and photo rows."""
+        a=run[0]
+        if a.kind=='L':
+            rect(M,y,W-2*M,47,VIOLET,9)
+            tx(M+16,y+29,'Открыть фотографии осмотра',15,WHITE,'B')
+            tx(W-M-17,y+29,'↗',19,WHITE,'B',True)
+            doc.linkURL(link,(M,H-y-47,W-M,H-y),relative=0,thickness=0)
+            return y+a.h
+        title=LABELS[a.key]+('' if a.first else ' · продолжение')
+        if a.kind=='v':
+            rect(M,y,W-2*M,44+20*len(run),'#F1ECFD',11)
+            tx(a.x,y+21,title.upper(),11,VIOLET,'B',fit=W-M-a.x-15)
+            for m,t in enumerate(run):tx(t.x,y+42+20*m,t.text,15,INK)
+            return y+a.head+sum(t.h+t.trail for t in run)+run[-1].foot
+        if a.num is not None:
+            tx(M,y+15,f'{a.num:02d}',13,VIOLET,'B')
+        tx(M+33 if a.num is not None else M,y+15,title,16,INK,'B',fit=W-2*M-33)
+        y+=a.head
+        for t in run:
+            if t.kind=='t':tx(t.x,y+20,t.text,15,INK)
+            else:draw_row(t,y)
+            y+=t.h
+            if t.rule is not None and not (last and t is run[-1]):
+                rect(M,y+t.rule,W-2*M,.8,RULE)
+            y+=t.trail
+        return y
+    for p,(first,end,_,_) in enumerate(lay.pages):
+        y=chrome(p==0)
+        page=lay.atoms[first:end]
+        i=0
+        while i<len(page):
+            j=i
+            while j<len(page) and page[j].key==page[i].key:j+=1
+            y=draw_run(page[i:j],y,j==len(page))
+            i=j
         doc.showPage()
-        return page(False)
-    def make_rows(images):
-        for i in range(0,len(images),2):
-            group=images[i:i+2]
-            box_w=(W-2*M-10)/2 if len(group)==2 else W-2*M
-            frames=[]
-            for blob,caption in group:
-                reader=ImageReader(BytesIO(blob))
-                w,h=reader.getSize()
-                scale=min(box_w/w,(178 if len(group)==2 else 236)/h)
-                frames.append((reader,w*scale,h*scale,lines(caption,box_w-4,11)))
-            height=max(f[2] for f in frames)
-            caption_h=max(len(f[3]) for f in frames)*14
-            yield (frames,box_w,height,height+caption_h+17)
-    def heading(pos,k,continued):
-        tx(M,pos+15,f'{idx:02d}',13,VIOLET,'B')
-        tx(M+33,pos+15,LABELS[k]+(' · продолжение' if continued else ''),16,INK,'B',fit=W-2*M-33)
-    blocks=[k for k in list(LABELS)[3:] if data[k] or photos.get(k)]
-    if not blocks:
-        data['other']='Подборщик не добавил комментариев.'
-        blocks=['other']
-    idx=0
-    for k in blocks:
-        verdict=k=='verdict'
-        idx+=int(not verdict)
-        x=M+16 if verdict else M+33
-        textlines=lines(data[k],W-M-x-(16 if verdict else 0),15)
-        rows=list(make_rows(photos.get(k,[])))
-        # Keep a short description with its first photo whenever possible.
-        if rows:
-            first_h=47+len(textlines)*20+rows[0][3]
-            if first_h<=end-109 and y+first_h>end:y=new()
-        first=True
-        while textlines:
-            pad=60 if verdict else 47
-            available=int((end-y-pad)//20)
-            if available<min(3,len(textlines)) or (len(textlines)>available and len(textlines)*20+pad<end-102):
-                y=new()
-                available=int((end-y-pad)//20)
-            part=textlines[:available]
-            textlines=textlines[available:]
-            title=LABELS[k]+(' · продолжение' if not first else '')
-            if verdict:
-                rect(M,y,W-M*2,44+20*len(part),'#F1ECFD',11)
-                tx(x,y+21,title.upper(),11,VIOLET,'B',fit=W-M-x-15)
-                for i,l in enumerate(part):tx(x,y+42+i*20,l,15,INK)
-                y+=60+len(part)*20
-            else:
-                heading(y,k,not first)
-                for i,l in enumerate(part):tx(x,y+37+i*20,l,15,INK)
-                y+=32+20*len(part)
-                if not rows or textlines:
-                    rect(M,y,W-2*M,.8,RULE)
-                    y+=15
-            first=False
-        for frames,box_w,height,total in rows:
-            if y+total+15+(29 if first else 0)>end:
-                y=new()
-                heading(y,k,not first)
-                y+=29
-            elif first:
-                heading(y,k,False)
-                y+=29
-            first=False
-            for j,(reader,iw,ih,caption) in enumerate(frames):
-                left=M+j*(box_w+10)
-                dx=left+(box_w-iw)*.5
-                dy=H-y-(height+ih)*.5
-                rect(left,y,box_w,height,'#F5F4F7',6)
-                doc.saveState()
-                path=doc.beginPath()
-                path.roundRect(dx,dy,iw,ih,5)
-                doc.clipPath(path,stroke=0,fill=0)
-                doc.drawImage(reader,dx,dy,iw,ih)
-                doc.restoreState()
-                for i,line in enumerate(caption):tx(left+2,y+height+15+14*i,line,11,FADE)
-            y+=total
-        if rows:
-            rect(M,y,W-2*M,.8,RULE)
-            y+=15
-    if link:
-        if y+59>end:y=new()
-        rect(M,y,W-2*M,47,VIOLET,9)
-        tx(M+16,y+29,'Открыть фотографии осмотра',15,WHITE,'B')
-        tx(W-M-17,y+29,'↗',19,WHITE,'B',True)
-        doc.linkURL(link,(M,H-y-47,W-M,H-y),relative=0,thickness=0)
-    doc.showPage()
     doc.save()
     return stream.getvalue()
 
