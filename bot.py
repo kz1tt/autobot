@@ -130,6 +130,12 @@ class Bot:
         seconds=sum(v.get('duration',0) for v in voices)
         return (f'🎙 {len(voices)}  ·  {seconds//60}:{seconds%60:02d}   |   '
                 f'📷 {len(d["photos"])}   |   Текстовых заметок — {len(d["items"])-len(voices)}')
+    def checkpoint(self,u):
+        """Save the current view before waiting for a Telegram notification."""
+        state=self.drafts[u]
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO active VALUES(?,?,?)',
+                            (u,self.views.get(u,'notes'),json.dumps(state,ensure_ascii=False)))
     def breakdown(self,d):
         return '\n'.join(f'{LABELS[key]} — {n} фото' for key in PHOTO_KEYS
                          if (n:=sum(p['key']==key for p in d['photos'])))
@@ -145,6 +151,7 @@ class Bot:
         if d['photos']:rows.append([UNDO_PHOTO])
         pending=sum(not p['key'] for p in d['photos'])
         hint=f'Выберите раздел для полученных фото ({pending}).' if pending else 'К какому разделу добавить фото?'
+        self.checkpoint(u)
         self.say(u,hint+' Голосовые можно отправлять в любой момент.\n'+self.counts(d),rows+[[MORE]],quiet=True)
     def notes(self,u,extra='',quiet=False):
         self.views[u]='notes'
@@ -159,6 +166,7 @@ class Bot:
         rows=[[PHOTOS,PREP],[STATUS,ALBUM]]
         if d['items']:rows.append([UNDO])
         if d.get('draft'):rows.append([CONT])
+        self.checkpoint(u)
         self.say(u,'\n'.join(parts),rows+[[BACK]],quiet=quiet)
     def collect_photos(self,d):
         photos={}
@@ -230,18 +238,15 @@ class Bot:
         mid=m.get('message_id')
         d=self.drafts.get(u)
         if mid and d and mid in d.get('received',[]):return
+        if mid and d:
+            d['received']=(d.get('received',[])+[mid])[-300:]
         try:
             self.dispatch(u,m,t,who)
         finally:
-            with self.db:
-                active=self.drafts.get(u)
-                if active is not None:
-                    if mid:
-                        active['received']=(active.get('received',[])+[mid])[-300:]
-                    self.db.execute('INSERT OR REPLACE INTO active VALUES(?,?,?)',
-                                    (u,self.views.get(u,'notes'),json.dumps(active,ensure_ascii=False)))
-                elif d is not None:
-                    self.db.execute('DELETE FROM active WHERE user=?',(u,))
+            if u in self.drafts:
+                self.checkpoint(u)
+            elif d is not None:
+                with self.db:self.db.execute('DELETE FROM active WHERE user=?',(u,))
     def dispatch(self,u,m,t,who):
         admin,brand=who
         view=self.views.get(u,'home')
@@ -258,7 +263,8 @@ class Bot:
             if d:
                 self.say(u,'Сначала завершите текущий осмотр.',[[RESUME,CANCEL],[BACK]])
                 return
-            self.drafts[u]={'link':'','items':[],'photos':[],'section':None}
+            self.drafts[u]={'link':'','items':[],'photos':[],'section':None,
+                            'received':[m['message_id']] if m.get('message_id') else []}
             return self.notes(u,'Осмотр начат.')
         if t==PAST:
             rows=self.db.execute('SELECT id,title FROM reports WHERE user=? ORDER BY id DESC',(u,)).fetchall()
@@ -315,6 +321,20 @@ class Bot:
         if 'photo' in m and view in ('notes','photos','archive','home','preview','summary'):
             return self.add_photo(u,m)
         if t==PHOTOS:return self.picker(u)
+        # A previous keyboard can remain visible during a network delay.
+        # Treat its buttons as commands even if another tap already switched views.
+        if view in ('notes','photos','summary'):
+            if t==MORE:return self.notes(u)
+            choice=t.removeprefix('📷 ').split(' · ')[0]
+            key=next((k for k in PHOTO_KEYS if LABELS[k]==choice),None)
+            if key and (view=='photos' or t.startswith('📷 ')):
+                repeated=(d['section']==key and view=='notes')
+                d['section']=key
+                for p in d['photos']:
+                    if not p['key']:p['key']=key
+                return self.notes(u,'' if repeated else 'Отправляйте фото по одному или альбомом. Голосовые можно записывать на любую тему.',quiet=repeated)
+            if t==UNDO_PHOTO and view!='photos':return self.picker(u)
+            if view=='notes' and re.fullmatch(r'Убрать №[0-9]{1,2}',t):return self.notes(u)
         if t==STATUS:
             self.views[u]='summary'
             desc=[self.counts(d),self.breakdown(d)]
@@ -332,17 +352,9 @@ class Bot:
             if 1<=i<=len(d['photos']):d['photos'].pop(i-1)
             return self.notes(u)
         if view in ('photos','summary'):
-            if t==MORE:return self.notes(u)
             if t==UNDO_PHOTO:
                 if d['photos']:d['photos'].pop()
                 return self.picker(u)
-            choice=t.removeprefix('📷 ').split(' · ')[0]
-            key=next((k for k in PHOTO_KEYS if LABELS[k]==choice),None)
-            if key and view=='photos':
-                d['section']=key
-                for p in d['photos']:
-                    if not p['key']:p['key']=key
-                return self.notes(u,'Отправляйте фото по одному или альбомом. Голосовые можно записывать на любую тему.')
             if t not in (PREP,ALBUM,RESUME):
                 raise UserError('Выберите действие на клавиатуре или нажмите «К заметкам».')
         if t==RESUME or (t==CONT and view=='notes'):
